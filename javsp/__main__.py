@@ -32,12 +32,12 @@ from javsp.__version__ import __version__
 from javsp.config import Cfg
 from javsp.datatype import Movie, setup_filemove_log
 from javsp.dispatcher import import_crawlers, parallel_crawler
-from javsp.file import get_fmt_size, scan_movies
+from javsp.file import backup_for_overwrite, get_fmt_size, make_output_dir, prune_empty_dirs, restore_backups, scan_movies
 from javsp.func import check_update, get_scan_dir
 from javsp.image import get_pic_size, valid_pic
 from javsp.lib import prompt
 from javsp.nfo import write_nfo
-from javsp.processor import download_cover, generate_names, process_poster
+from javsp.processor import check_output_targets, download_cover, generate_names, process_poster
 from javsp.summarizer import info_summary, load_actress_aliases
 from javsp.web.base import download
 from javsp.web.translate import translate_movie_info
@@ -92,6 +92,9 @@ def _process_single_movie(movie, total_step, stats, cfg):
     filenames = [os.path.split(i)[1] for i in movie.files]
     logger.info("正在整理: " + ", ".join(filenames))
     inner_bar = tqdm(total=total_step, desc="步骤", ascii=True, leave=False)
+    # 本次为该影片新建的输出目录与已备份的产物，整理失败时用于恢复现场
+    created_dirs = []
+    backed_up = []
 
     def check_step(result, msg="步骤错误"):
         """检查一个整理步骤的结果，并负责更新tqdm的进度"""
@@ -140,8 +143,15 @@ def _process_single_movie(movie, total_step, stats, cfg):
         step_with_id("生成文件名", lambda: generate_names(movie))
         check_step(movie.save_dir, "无法按命名规则生成目标文件夹")
         try:
-            if not os.path.exists(movie.save_dir):
-                os.makedirs(movie.save_dir)
+            created_dirs = make_output_dir(movie.save_dir)
+            # 提交前预检：目标影片已存在则放弃整理，此时尚未下载图片和移动文件
+            check_output_targets(movie)
+            # 可能被覆盖的图片在写入前先备份
+            backed_up += backup_for_overwrite([movie.fanart_file, movie.poster_file])
+        except FileExistsError as e:
+            prune_empty_dirs(created_dirs)
+            movie_id = movie.dvdid or movie.cid or "未知番号"
+            raise Exception(f"[{movie_id}] {e}") from e
         except OSError as e:
             movie_id = movie.dvdid or movie.cid or "未知番号"
             raise Exception(f"[{movie_id}] 创建目标文件夹失败: {movie.save_dir}: {e}") from e
@@ -202,6 +212,7 @@ def _process_single_movie(movie, total_step, stats, cfg):
             check_step(True)
 
         inner_bar.set_description("写入NFO")
+        backed_up += backup_for_overwrite([movie.nfo_file])
         step_with_id("写入NFO", lambda: write_nfo(movie.info, movie.nfo_file))
         if cfg.summarizer.move_files:
             inner_bar.set_description("移动影片文件")
@@ -218,6 +229,11 @@ def _process_single_movie(movie, total_step, stats, cfg):
             logger.info(f"整理完成，相关文件已保存到: {movie.save_dir}\n")
         else:
             logger.info(f"刮削完成，相关文件已保存到: {movie.nfo_file}\n")
+    except Exception:
+        # 整理失败：先还原被备份的旧产物，再清理本次新建且仍为空的目录
+        restore_backups(backed_up)
+        prune_empty_dirs(created_dirs)
+        raise
     finally:
         inner_bar.close()
 

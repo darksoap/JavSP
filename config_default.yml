@@ -103,6 +103,10 @@ summarizer:
   match_subtitles: true
   # 是否在运行统计中显示文件移动详情（原路径 -> 新路径），默认关闭
   filemove_log: false
+  # 覆盖已存在的 movie.nfo / poster / fanart 之前，先把旧文件备份为同名 .bak（便于回退误覆盖）
+  # 后续步骤失败时会自动把备份放回原位；新文件已经写出的则保留 .bak
+  # 影片文件本身始终不覆盖：目标已存在时直接放弃整理该影片
+  backup_on_overwrite: true
 
   # 路径相关的选项
   path: 

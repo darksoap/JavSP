@@ -240,6 +240,8 @@ class Summarizer(BaseConfig):
     move_files: bool = True
     match_subtitles: bool = True
     filemove_log: bool = False
+    # 覆盖已存在的NFO/封面/横版封面前先备份为同名 .bak 文件
+    backup_on_overwrite: bool = True
     path: PathSummarize
     nfo: NFOSummarize
     cover: CoverSummarize

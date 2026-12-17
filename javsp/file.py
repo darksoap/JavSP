@@ -4,6 +4,7 @@ import itertools
 import logging
 import os
 import re
+import shutil
 from sys import platform
 
 __all__ = [
@@ -11,6 +12,10 @@ __all__ = [
     "get_fmt_size",
     "get_remaining_path_len",
     "replace_illegal_chars",
+    "make_output_dir",
+    "prune_empty_dirs",
+    "backup_for_overwrite",
+    "restore_backups",
 ]
 
 
@@ -215,6 +220,76 @@ def get_remaining_path_len(path):
     length = len(fullpath.encode("utf-8")) if Cfg().summarizer.path.length_by_byte else len(fullpath)
     remaining = Cfg().summarizer.path.length_maximum - length
     return remaining
+
+
+def make_output_dir(path: str) -> list[str]:
+    """创建输出目录，返回本次实际新建的目录列表（自上而下）
+
+    已存在的目录不会出现在返回值中，供整理失败时清理空壳目录使用。
+    """
+    abspath = os.path.abspath(path)
+    created = []
+    probe = abspath
+    while not os.path.isdir(probe) and os.path.dirname(probe) != probe:
+        created.append(probe)
+        probe = os.path.dirname(probe)
+    os.makedirs(abspath, exist_ok=True)
+    created.reverse()
+    return created
+
+
+def prune_empty_dirs(paths: list[str]) -> None:
+    """删除给定列表中仍为空的目录（自下而上），用于清理整理失败留下的空壳
+
+    只删除本次新建且仍为空的目录：非空目录和列表之外的父目录一律保留，
+    因此不会波及同一输出目录下其他已整理好的影片。
+    """
+    for path in sorted(paths, key=lambda p: p.count(os.sep), reverse=True):
+        try:
+            if os.path.isdir(path) and not os.listdir(path):
+                os.rmdir(path)
+                logger.debug(f"已清理整理失败留下的空目录: {path}")
+        except OSError as e:
+            logger.debug(f"目录非空或无法删除，保留: {path} ({e})")
+
+
+def backup_for_overwrite(paths: list[str]) -> list[tuple[str, str]]:
+    """覆盖前把已存在的产物备份为同名 .bak 文件（按配置可关闭）
+
+    仅用于NFO、封面、横版封面这类可重复生成的元数据产物；影片文件本身始终
+    不被覆盖。返回 (备份路径, 原路径) 列表供整理失败时还原，备份失败只告警不阻断整理。
+    """
+    if not Cfg().summarizer.backup_on_overwrite:
+        return []
+    backups = []
+    for path in paths:
+        if not path or not os.path.isfile(path):
+            continue
+        backup = path + ".bak"
+        try:
+            # 已存在旧备份时直接替换，保证 .bak 始终是上一次的内容
+            shutil.move(path, backup)
+            backups.append((backup, path))
+            logger.info(f"已备份原有的文件: {os.path.basename(path)} -> {os.path.basename(backup)}")
+        except OSError as e:
+            logger.warning(f"备份原有文件失败，将直接覆盖: {path}: {e}")
+    return backups
+
+
+def restore_backups(backups: list[tuple[str, str]]) -> None:
+    """整理失败时把备份还原回产物路径，保持失败前的文件状态
+
+    新产物已经写出的情况下不做任何还原（不拿旧数据覆盖新数据），只保留 .bak。
+    """
+    for backup, original in backups:
+        if os.path.exists(original):
+            logger.debug(f"新文件已写入，保留备份: {backup}")
+            continue
+        try:
+            shutil.move(backup, original)
+            logger.info(f"整理失败，已还原原有的文件: {os.path.basename(backup)} -> {os.path.basename(original)}")
+        except OSError as e:
+            logger.error(f"还原备份文件失败，请手动处理: '{backup}' -> '{original}' ({e})")
 
 
 def get_fmt_size(file_or_size) -> str:

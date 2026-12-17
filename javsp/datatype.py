@@ -12,7 +12,7 @@ from pydantic import BaseModel, ConfigDict, PrivateAttr, model_validator
 
 from javsp.avid import get_id, normalize_id
 from javsp.config import Cfg
-from javsp.lib import detect_special_attr, resource_path
+from javsp.lib import detect_special_attr, resource_path, same_file
 
 logger = logging.getLogger(__name__)
 filemove_logger = logging.getLogger("filemove")
@@ -192,6 +192,31 @@ class MovieInfo(BaseModel):
         return [name for name in cls.model_fields if name not in ("dvdid", "cid")]
 
 
+def _rollback_moves(moved_files: list, use_hardlink: bool) -> list:
+    """按逆序将已移动的文件放回原处，返回未能恢复的(原路径, 新路径)列表
+
+    硬链接模式只需删除目标链接；移动模式要把文件搬回去（源目录可能已在本轮
+    清理，故重建）。恢复失败时保留现场并告知用户，不将失败掩盖成成功。
+    """
+    unrecovered = []
+    for src, dst in reversed(moved_files):
+        try:
+            if use_hardlink:
+                os.unlink(dst)
+            else:
+                parent = os.path.dirname(src)
+                if parent:
+                    os.makedirs(parent, exist_ok=True)
+                shutil.move(dst, src)
+        except OSError as e:
+            logger.error(f"回滚失败，请手动恢复文件: '{dst}' -> '{src}' ({e})")
+            unrecovered.append((src, dst))
+    if not unrecovered:
+        logger.info(f"已回滚 {len(moved_files)} 个文件的移动，源文件已恢复到原位置")
+    moved_files.clear()
+    return unrecovered
+
+
 class Movie:
     """用于关联影片文件的类"""
 
@@ -250,15 +275,20 @@ class Movie:
             list[(src, dst)]: 所有已移动文件的(原路径, 新路径)列表
         """
 
-        def move_file(src: str, dst: str):
-            """移动（重命名）文件并记录信息到日志
+        def move_file(src: str, dst: str) -> bool:
+            """移动（重命名）文件并记录信息到日志，返回是否真的发生了移动
 
-            影片文件目标已存在时抛 FileExistsError 以中断流程（避免覆盖整理产物）；
-            字幕文件目标已存在时由调用方捕获并 warning 跳过（字幕是附属文件）。
+            目标就是源文件本身（同一路径，或同一 inode 的硬链接）时无需移动：返回
+            False 且不算冲突，与预检 check_output_targets 的判断保持一致，否则会出现
+            预检放行、这里却报错的矛盾。目标被别的文件占用时抛 FileExistsError 以中断
+            流程（影片文件）；字幕文件由调用方捕获并 warning 跳过（字幕是附属文件）。
             """
             abs_dst = os.path.abspath(dst)
             # shutil.move might overwrite dst file
             if os.path.exists(abs_dst):
+                if same_file(src, abs_dst):
+                    logger.debug(f"文件已在目标位置，跳过移动: '{abs_dst}'")
+                    return False
                 raise FileExistsError(f"File exists: {abs_dst}")
             if use_hardlink:
                 # 硬链接模式：源文件保留不动，仅在目标位置创建一个新的硬链接
@@ -274,63 +304,69 @@ class Movie:
             logger.info(f"重命名文件: '{src_rel}' -> '...{os.sep}{dst_name}'")
             # 目前StreamHandler并未设置filter，为了避免显示中出现重复的日志，这里暂时只能用debug级别
             filemove_logger.debug(f'移动（重命名）文件: \n  原路径: "{src}"\n  新路径: "{abs_dst}"')
+            return True
 
         moved_files = []
         src_dir = os.path.dirname(self.files[0])
-        if len(self.files) == 1:
-            fullpath = self.files[0]
-            ext = os.path.splitext(fullpath)[1]
-            newpath = os.path.join(self.save_dir, self.basename + ext)
-            move_file(fullpath, newpath)
-            moved_files.append((fullpath, newpath))
-        else:
-            for i, fullpath in enumerate(self.files, start=1):
+        try:
+            if len(self.files) == 1:
+                fullpath = self.files[0]
                 ext = os.path.splitext(fullpath)[1]
-                newpath = os.path.join(self.save_dir, self.basename + f"-CD{i}" + ext)
-                move_file(fullpath, newpath)
-                moved_files.append((fullpath, newpath))
+                newpath = os.path.join(self.save_dir, self.basename + ext)
+                if move_file(fullpath, newpath):
+                    moved_files.append((fullpath, newpath))
+            else:
+                for i, fullpath in enumerate(self.files, start=1):
+                    ext = os.path.splitext(fullpath)[1]
+                    newpath = os.path.join(self.save_dir, self.basename + f"-CD{i}" + ext)
+                    if move_file(fullpath, newpath):
+                        moved_files.append((fullpath, newpath))
 
-        # 移动匹配的字幕文件（基于番号模糊匹配：IPZ-380 == ipz380 == ipz00380）
-        if Cfg().summarizer.match_subtitles:
-            movie_norm_id = normalize_id(self.dvdid)
-            if movie_norm_id:
-                sub_dir = os.path.dirname(self.files[0])
-                if os.path.isdir(sub_dir):
-                    # 先过滤出目录中的字幕文件，没有则直接跳过后续匹配逻辑
-                    sub_files = [
-                        f
-                        for f in sorted(os.listdir(sub_dir))
-                        if os.path.isfile(os.path.join(sub_dir, f)) and os.path.splitext(f)[1].lower() in (".srt", ".ass")
-                    ]
-                    if sub_files:
-                        # 收集所有番号匹配的字幕
-                        matched_subs = []
-                        for f in sub_files:
-                            f_path = os.path.join(sub_dir, f)
-                            f_stem, f_ext = os.path.splitext(f)
-                            sub_id = get_id(f_stem)
-                            if sub_id and normalize_id(sub_id) == movie_norm_id:
-                                matched_subs.append((f_path, f_stem, f_ext))
-                        # 多CD视频与字幕数量不匹配时仅 warning，仍按规则一起移动
-                        if len(self.files) > 1 and len(matched_subs) not in (0, len(self.files)):
-                            logger.warning(
-                                f"多CD视频({len(self.files)}个)与匹配字幕({len(matched_subs)}个)数量不一致，仍将一起移动"
-                            )
-                        for f_path, f_stem, f_ext in matched_subs:
-                            if len(self.files) == 1:
-                                target_basename = self.basename
-                            else:
-                                target_basename = self.basename
-                                cd_m = re.search(r"cd(\d+)$", f_stem, re.I)
-                                if cd_m:
-                                    target_basename += f"-CD{cd_m.group(1)}"
-                            new_sub_path = os.path.join(self.save_dir, target_basename + f_ext.lower())
-                            try:
-                                move_file(f_path, new_sub_path)
-                                logger.info(f"已移动字幕文件: '{f_path}'")
-                                moved_files.append((f_path, new_sub_path))
-                            except FileExistsError:
-                                logger.warning(f"字幕文件已存在，跳过: '{new_sub_path}'")
+            # 移动匹配的字幕文件（基于番号模糊匹配：IPZ-380 == ipz380 == ipz00380）
+            if Cfg().summarizer.match_subtitles:
+                movie_norm_id = normalize_id(self.dvdid)
+                if movie_norm_id:
+                    sub_dir = os.path.dirname(self.files[0])
+                    if os.path.isdir(sub_dir):
+                        # 先过滤出目录中的字幕文件，没有则直接跳过后续匹配逻辑
+                        sub_files = [
+                            f
+                            for f in sorted(os.listdir(sub_dir))
+                            if os.path.isfile(os.path.join(sub_dir, f)) and os.path.splitext(f)[1].lower() in (".srt", ".ass")
+                        ]
+                        if sub_files:
+                            # 收集所有番号匹配的字幕
+                            matched_subs = []
+                            for f in sub_files:
+                                f_path = os.path.join(sub_dir, f)
+                                f_stem, f_ext = os.path.splitext(f)
+                                sub_id = get_id(f_stem)
+                                if sub_id and normalize_id(sub_id) == movie_norm_id:
+                                    matched_subs.append((f_path, f_stem, f_ext))
+                            # 多CD视频与字幕数量不匹配时仅 warning，仍按规则一起移动
+                            if len(self.files) > 1 and len(matched_subs) not in (0, len(self.files)):
+                                logger.warning(
+                                    f"多CD视频({len(self.files)}个)与匹配字幕({len(matched_subs)}个)数量不一致，仍将一起移动"
+                                )
+                            for f_path, f_stem, f_ext in matched_subs:
+                                if len(self.files) == 1:
+                                    target_basename = self.basename
+                                else:
+                                    target_basename = self.basename
+                                    cd_m = re.search(r"cd(\d+)$", f_stem, re.I)
+                                    if cd_m:
+                                        target_basename += f"-CD{cd_m.group(1)}"
+                                new_sub_path = os.path.join(self.save_dir, target_basename + f_ext.lower())
+                                try:
+                                    if move_file(f_path, new_sub_path):
+                                        logger.info(f"已移动字幕文件: '{f_path}'")
+                                        moved_files.append((f_path, new_sub_path))
+                                except FileExistsError:
+                                    logger.warning(f"字幕文件已存在，跳过: '{new_sub_path}'")
+        except Exception:
+            # 任何一个文件移动失败都逆序恢复已移动的文件，避免影片被拆到两个目录
+            _rollback_moves(moved_files, use_hardlink)
+            raise
 
         # 清理空目录：放在所有文件移动之后，避免提前删除仍含字幕的源目录
         try:

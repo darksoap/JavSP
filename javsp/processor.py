@@ -14,7 +14,7 @@ from javsp.datatype import Movie
 from javsp.file import get_fmt_size, get_remaining_path_len, replace_illegal_chars
 from javsp.func import split_by_punc
 from javsp.image import LabelPosition, add_label_to_poster, get_pic_size, valid_pic
-from javsp.lib import resource_path
+from javsp.lib import resource_path, same_file
 from javsp.web.base import download
 
 logger = logging.getLogger(__name__)
@@ -22,6 +22,11 @@ logger = logging.getLogger(__name__)
 # 海报标签图片（模块级常量）
 SUBTITLE_MARK_FILE = Image.open(os.path.abspath(resource_path("image/sub_mark.png")))
 UNCENSORED_MARK_FILE = Image.open(os.path.abspath(resource_path("image/unc_mark.png")))
+
+
+def measure_len(text: str) -> int:
+    """按配置计算一个字段在路径中占用的长度（字节或字符）"""
+    return len(text.encode("utf-8")) if Cfg().summarizer.path.length_by_byte else len(text)
 
 
 def generate_names(movie: Movie):
@@ -80,64 +85,98 @@ def generate_names(movie: Movie):
 
     copyd["num"] = copyd["num"] + movie.attr_str
     longest_ext = max((os.path.splitext(i)[1] for i in movie.files), key=len)
-    for end in range(len(ori_title_break), 0, -1):
-        copyd["rawtitle"] = replace_illegal_chars("".join(ori_title_break[:end]).strip())
-        for sub_end in range(len(title_break), 0, -1):
-            copyd["title"] = replace_illegal_chars("".join(title_break[:sub_end]).strip())
-            if Cfg().summarizer.move_files:
-                save_dir = os.path.normpath(Cfg().summarizer.path.output_folder_pattern.format(**copyd)).strip()
-                basename = os.path.normpath(Cfg().summarizer.path.basename_pattern.format(**copyd)).strip()
-            else:
-                # 如果不整理文件，则保存抓取的数据到当前目录
-                save_dir = os.path.dirname(movie.files[0])
-                filebasename = os.path.basename(movie.files[0])
-                ext = os.path.splitext(filebasename)[1]
-                basename = filebasename.replace(ext, "")
-            long_path = os.path.join(save_dir, basename + longest_ext)
-            remaining = get_remaining_path_len(os.path.abspath(long_path))
-            if remaining > 0:
-                movie.save_dir = save_dir
-                movie.basename = basename
-                movie.nfo_file = os.path.join(
-                    save_dir,
-                    Cfg().summarizer.nfo.basename_pattern.format(**copyd) + ".nfo",
-                )
-                movie.fanart_file = os.path.join(
-                    save_dir,
-                    Cfg().summarizer.fanart.basename_pattern.format(**copyd) + ".jpg",
-                )
-                movie.poster_file = os.path.join(
-                    save_dir,
-                    Cfg().summarizer.cover.basename_pattern.format(**copyd) + ".jpg",
-                )
-                return legalize_info()
-    else:
-        # 以防万一，当整理路径非常深或者标题起始很长一段没有标点符号时，硬性截短生成的名称
-        # remaining 为负数时表示需要削减的字符数，确保截断后长度不为负
-        copyd["title"] = copyd["title"][: max(0, len(copyd["title"]) + remaining)]
-        copyd["rawtitle"] = copyd["rawtitle"][: max(0, len(copyd["rawtitle"]) + remaining)]
-        # 如果不整理文件，则保存抓取的数据到当前目录
-        if not Cfg().summarizer.move_files:
+
+    def build_paths(d: dict) -> tuple[str, str]:
+        """用给定的字段字典生成目标目录和文件名（不修改movie）"""
+        if Cfg().summarizer.move_files:
+            save_dir = os.path.normpath(Cfg().summarizer.path.output_folder_pattern.format(**d)).strip()
+            basename = os.path.normpath(Cfg().summarizer.path.basename_pattern.format(**d)).strip()
+        else:
+            # 如果不整理文件，则保存抓取的数据到当前目录
             save_dir = os.path.dirname(movie.files[0])
             filebasename = os.path.basename(movie.files[0])
             ext = os.path.splitext(filebasename)[1]
             basename = filebasename.replace(ext, "")
-        else:
-            save_dir = os.path.normpath(Cfg().summarizer.path.output_folder_pattern.format(**copyd)).strip()
-            basename = os.path.normpath(Cfg().summarizer.path.basename_pattern.format(**copyd)).strip()
-        movie.save_dir = save_dir
-        movie.basename = basename
+        return save_dir, basename
 
-        movie.nfo_file = os.path.join(save_dir, Cfg().summarizer.nfo.basename_pattern.format(**copyd) + ".nfo")
-        movie.fanart_file = os.path.join(save_dir, Cfg().summarizer.fanart.basename_pattern.format(**copyd) + ".jpg")
-        movie.poster_file = os.path.join(save_dir, Cfg().summarizer.cover.basename_pattern.format(**copyd) + ".jpg")
+    def fits(d: dict) -> bool:
+        """按最长扩展名估算，目标路径是否仍在长度预算内"""
+        save_dir, basename = build_paths(d)
+        return get_remaining_path_len(os.path.abspath(os.path.join(save_dir, basename + longest_ext))) > 0
 
-        # 截断后仍超长则给出明确警告，后续文件操作会暴露实际问题
+    def shorten_titles(d: dict) -> bool:
+        """按字符边界逐个截短标题，直到路径满足长度预算
+
+        仅在标点边界内找不到可行前缀时调用。截到空标题仍不满足（比如命名模板本身
+        或输出根目录过长）时返回 False，由调用方放弃整理，避免留下一个仍超长或
+        被硬截断的路径。
+        """
+        for _ in range(len(d["title"]) + len(d["rawtitle"])):
+            if fits(d):
+                return True
+            before = (d["title"], d["rawtitle"])
+            # 每次截短占用更大的那个字段，尽量保留另一个字段的完整信息
+            if measure_len(d["title"]) >= measure_len(d["rawtitle"]):
+                d["title"] = d["title"][:-1]
+            else:
+                d["rawtitle"] = d["rawtitle"][:-1]
+            if (d["title"], d["rawtitle"]) == before:  # 两个字段均已截空，无法再缩短
+                return False
+        return fits(d)
+
+    # 优先按标点边界寻找可保留的最长标题（从完整标题开始逐级缩短）
+    for end in range(len(ori_title_break), 0, -1):
+        copyd["rawtitle"] = replace_illegal_chars("".join(ori_title_break[:end]).strip())
+        for sub_end in range(len(title_break), 0, -1):
+            copyd["title"] = replace_illegal_chars("".join(title_break[:sub_end]).strip())
+            if fits(copyd):
+                break
+        if fits(copyd):
+            break
+    if not fits(copyd) and not shorten_titles(copyd):
+        save_dir, basename = build_paths(copyd)
         long_path = os.path.join(save_dir, basename + longest_ext)
-        if get_remaining_path_len(os.path.abspath(long_path)) <= 0:
-            logger.warning(f"生成的整理路径仍超过长度限制，请检查命名模板或输出目录: {long_path}")
+        raise ValueError(
+            f"截短标题仍无法满足长度预算({Cfg().summarizer.path.length_maximum})，请缩短命名模板或输出目录: {long_path}"
+        )
 
-        return legalize_info()
+    movie.save_dir, movie.basename = build_paths(copyd)
+    movie.nfo_file = os.path.join(
+        movie.save_dir,
+        Cfg().summarizer.nfo.basename_pattern.format(**copyd) + ".nfo",
+    )
+    movie.fanart_file = os.path.join(
+        movie.save_dir,
+        Cfg().summarizer.fanart.basename_pattern.format(**copyd) + ".jpg",
+    )
+    movie.poster_file = os.path.join(
+        movie.save_dir,
+        Cfg().summarizer.cover.basename_pattern.format(**copyd) + ".jpg",
+    )
+    return legalize_info()
+
+
+def check_output_targets(movie: Movie):
+    """在写入任何文件前检查目标位置，避免整理到一半才失败
+
+    目标影片已存在时直接放弃该影片（不覆盖已整理好的内容）：此时尚未下载图片、
+    尚未移动任何文件，源目录保持原状。不整理文件（原地写元数据）时不做此检查。
+    """
+    if not Cfg().summarizer.move_files:
+        return
+    conflicts = []
+    multi = len(movie.files) > 1
+    for i, src in enumerate(movie.files, start=1):
+        ext = os.path.splitext(src)[1]
+        suffix = f"-CD{i}" if multi else ""
+        dst = os.path.join(movie.save_dir, movie.basename + suffix + ext)
+        # 源文件已在目标位置（同一路径，或目标已是同一 inode 的硬链接）：无需移动，不算冲突
+        if same_file(src, dst):
+            continue
+        if os.path.exists(dst):
+            conflicts.append(dst)
+    if conflicts:
+        raise FileExistsError("目标影片文件已存在，为避免覆盖已放弃整理: " + ", ".join(conflicts))
 
 
 def download_cover(covers, fanart_path, big_covers=[], movie_id=""):

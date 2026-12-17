@@ -5,7 +5,7 @@ import re
 import sys
 from pathlib import Path
 
-__all__ = ["re_escape", "resource_path", "strftime_to_minutes", "detect_special_attr", "prompt"]
+__all__ = ["re_escape", "resource_path", "strftime_to_minutes", "detect_special_attr", "prompt", "same_file"]
 
 
 _special_chars_map = {i: "\\" + chr(i) for i in b"()[]{}?*+|^$\\."}
@@ -74,6 +74,19 @@ def detect_special_attr(filepath: str, avid: str = None) -> str:
     # 最终格式化
     result = "".join(sorted(set(result), reverse=True))
     return result
+
+
+def same_file(a: str, b: str) -> bool:
+    """判断两个路径是否指向同一个文件（同一路径，或同一 inode 的硬链接）
+
+    任一路径不存在时返回 False。预检用它区分"文件已在目标位置"与"目标被别的
+    文件占用"，移动阶段用它跳过无需移动的文件，两处必须保持一致，否则会出现
+    预检放行、移动时却报 FileExistsError 的矛盾。
+    """
+    try:
+        return os.path.exists(a) and os.path.exists(b) and os.path.samefile(a, b)
+    except OSError:
+        return False
 
 
 def prompt(message: str, what: str) -> str:
