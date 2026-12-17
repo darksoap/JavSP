@@ -148,6 +148,35 @@ class Crawler(BaseConfig):
     sleep_after_scraping: Duration
     use_javdb_cover: UseJavDBCover
     normalize_actress_name: bool
+    # 字段级的来源优先级：键为字段名，值为按优先级排列的抓取器名（未列出的抓取器沿用抓取顺序）
+    field_precedence: dict[str, list[str]] = {}
+    # 多个来源对同一字段给出不同取值时是否提示（选取结果不受此开关影响）
+    warn_field_conflict: bool = True
+
+    @model_validator(mode="before")
+    @classmethod
+    def filter_invalid_precedence(cls, data):
+        """忽略 field_precedence 中不存在的字段名与抓取器名，避免优先级配置静默失效"""
+        valid_fields = {e.value for e in MovieInfoField}
+        valid_crawlers = {e.value for e in CrawlerID}
+        if isinstance(data, dict):
+            precedence = data.get("field_precedence") or {}
+            cleaned = {}
+            invalid_fields, invalid_crawlers = [], []
+            for field, sources in precedence.items():
+                if field not in valid_fields:
+                    invalid_fields.append(field)
+                    continue
+                kept = [i for i in sources if i in valid_crawlers]
+                invalid_crawlers.extend(i for i in sources if i not in valid_crawlers)
+                if kept:
+                    cleaned[field] = kept
+            if invalid_fields:
+                _logger.warning(f"配置的汇总字段无效，已自动忽略: {', '.join(invalid_fields)}")
+            if invalid_crawlers:
+                _logger.warning(f"配置的字段优先级中的抓取器无效，已自动忽略: {', '.join(set(invalid_crawlers))}")
+            data["field_precedence"] = cleaned
+        return data
 
 
 class MovieDefault(BaseConfig):

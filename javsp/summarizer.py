@@ -13,6 +13,12 @@ logger = logging.getLogger(__name__)
 # 女优别名映射表（全局状态，由 load_actress_aliases 加载）
 actressAliasMap: dict = {}
 
+# 由汇总/命名阶段自身生成的字段，不参与跨来源的数据合并
+OUTPUT_ONLY_FIELDS = {"covers", "big_covers", "field_sources", "nfo_title", "title_break", "ori_title_break", "label"}
+
+# 取值为0/空即视为没有数据的字段（部分站点无评分时返回0，此时应继续尝试其他来源）
+ZERO_MEANS_MISSING = {"score"}
+
 
 def load_actress_aliases():
     """加载女优别名映射表"""
@@ -31,51 +37,85 @@ def resolve_alias(name):
     return name  # 如果找不到别名对应的固定名字，则返回原名
 
 
-def info_summary(movie: Movie, all_info: dict[str, MovieInfo]):
-    """汇总多个来源的在线数据生成最终数据"""
-    final_info = MovieInfo(movie)
-    ########## 部分字段配置了专门的选取逻辑，先处理这些字段 ##########
-    # genre
-    if "javdb" in all_info and all_info["javdb"].genre:
-        final_info.genre = all_info["javdb"].genre
+def _has_value(field: str, value) -> bool:
+    """判断某个来源的字段取值是否算作"有值"
 
-    ########## 移除所有抓取器数据中，标题尾部的女优名 ##########
+    None 一律视为缺值；布尔字段的 False 是有效结论（如 uncensored=False 表示有码）；
+    字符串/列表/字典要求非空，避免空串和空列表被当作数据采用。
+    """
+    if value is None:
+        return False
+    if isinstance(value, bool):
+        return True
+    if field in ZERO_MEANS_MISSING:
+        return bool(value)
+    if isinstance(value, str):
+        return bool(value.strip())
+    if isinstance(value, (list, dict, set)):
+        return bool(value)
+    return True
+
+
+def _source_view(info: MovieInfo, fields: list[str]) -> dict:
+    """生成用于合并的字段快照
+
+    标题清洗发生在快照上，不改写来源对象：保留各站的原始数据便于追溯和排查。
+    """
+    view = {field: getattr(info, field) for field in fields}
     if Cfg().summarizer.title.remove_trailing_actor_name:
-        for name, data in all_info.items():
-            data.title = remove_trail_actor_in_title(data.title, data.actress)
-    ########## 然后检查所有字段，如果某个字段还是默认值，则按照优先级选取数据 ##########
-    # parser直接更新了all_info中的项目，而初始all_info是按照优先级生成的，已经符合配置的优先级顺序了
-    # 按照优先级取出各个爬虫获取到的信息
-    attrs = MovieInfo.get_merge_fields()
+        view["title"] = remove_trail_actor_in_title(view["title"], view["actress"])
+    return view
+
+
+def _precedence(field: str, sources: list[str]) -> list[str]:
+    """生成某字段的来源优先级：配置中显式列出的抓取器在前，其余沿用抓取顺序"""
+    preferred = [i for i in Cfg().crawler.field_precedence.get(field, []) if i in sources]
+    return preferred + [i for i in sources if i not in preferred]
+
+
+def info_summary(movie: Movie, all_info: dict[str, MovieInfo]):
+    """按字段级优先级汇总多个来源的数据生成最终数据
+
+    每个字段独立地在优先级序列上取第一个有值的来源，字段之间互不影响；
+    同一字段在多个来源间取值不一致时只选取、不混合，并给出提示。
+    """
+    final_info = MovieInfo(movie)
+    fields = [i for i in MovieInfo.get_merge_fields() if i not in OUTPUT_ONLY_FIELDS]
+    sources = list(all_info)
+    # 先在副本上完成标题清洗等预处理，合并过程只读这些快照
+    views = {name: _source_view(info, fields) for name, info in all_info.items()}
+    field_sources = {}  # 记录每个字段最终采用了哪个来源
+    disagreements = {}  # 取值不一致的字段: 字段名: {来源: 取值}
+
+    ########## 逐字段按优先级选取（封面地址需要收集所有来源，放到后面单独处理） ##########
+    for attr in fields:
+        if attr in ("cover", "big_cover"):
+            continue
+        providers = [name for name in _precedence(attr, sources) if _has_value(attr, views[name][attr])]
+        if not providers:
+            continue
+        chosen = providers[0]
+        setattr(final_info, attr, views[chosen][attr])
+        field_sources[attr] = chosen
+        if any(views[name][attr] != views[chosen][attr] for name in providers[1:]):
+            disagreements[attr] = {name: views[name][attr] for name in providers}
+
+    if disagreements:
+        detail = ", ".join(f"{attr}({'/'.join(values)})" for attr, values in disagreements.items())
+        log = logger.warning if Cfg().crawler.warn_field_conflict else logger.debug
+        log(f"以下字段在各来源间取值不一致，已按优先级选取: {detail}")
+        for attr, values in disagreements.items():
+            logger.debug(f"字段'{attr}'各来源取值: " + "; ".join(f"{name}={value!r}" for name, value in values.items()))
+
+    ########## 按优先级收集各来源的封面地址（保留所有来源，供下载失败时回退） ##########
     covers, big_covers = [], []
-    field_sources = {}  # 记录每个字段来自哪个爬虫
-    for name, data in all_info.items():
-        absorbed = []
-        # 遍历所有属性，如果某一属性当前值为空而爬取的数据中含有该属性，则采用爬虫的属性
-        for attr in attrs:
-            incoming = getattr(data, attr)
-            current = getattr(final_info, attr)
-            if attr == "cover":
-                if incoming and (incoming not in covers):
-                    covers.append(incoming)
-                    absorbed.append(attr)
-            elif attr == "big_cover":
-                if incoming and (incoming not in big_covers):
-                    big_covers.append(incoming)
-                    absorbed.append(attr)
-            elif attr == "uncensored":
-                if (current is None) and (incoming is not None):
-                    setattr(final_info, attr, incoming)
-                    absorbed.append(attr)
-            else:
-                if (not current) and (incoming):
-                    setattr(final_info, attr, incoming)
-                    absorbed.append(attr)
-            # 记录字段来源（仅记录首次填充该字段的爬虫）
-            if attr in absorbed and attr not in field_sources:
-                field_sources[attr] = name
-        if absorbed:
-            logger.debug(f"从'{name}'中获取了字段: " + " ".join(absorbed))
+    cover_src = {}  # 封面url -> 来源，用于记录最终采用的封面出自哪个站点
+    for attr, bucket in (("cover", covers), ("big_cover", big_covers)):
+        for name in _precedence(attr, sources):
+            url = views[name][attr]
+            if url and (url not in bucket) and (url not in cover_src):
+                bucket.append(url)
+                cover_src[url] = name
     # 使用网站的番号作为番号
     if Cfg().crawler.respect_site_avid:
         id_weight = {}
@@ -103,20 +143,24 @@ def info_summary(movie: Movie, all_info: dict[str, MovieInfo]):
     if javdb_cover is not None:
         match Cfg().crawler.use_javdb_cover:
             case UseJavDBCover.fallback:
-                covers.remove(javdb_cover)
-                covers.append(javdb_cover)
+                if javdb_cover in covers:
+                    covers.remove(javdb_cover)
+                    covers.append(javdb_cover)
             case UseJavDBCover.no:
-                covers.remove(javdb_cover)
+                if javdb_cover in covers:
+                    covers.remove(javdb_cover)
 
     final_info.covers = covers
     final_info.big_covers = big_covers
     # 对cover和big_cover赋值，避免后续检查必须字段时出错
     if covers:
         final_info.cover = covers[0]
+        field_sources["cover"] = cover_src.get(covers[0], "")
     if big_covers:
         final_info.big_cover = big_covers[0]
+        field_sources["big_cover"] = cover_src.get(big_covers[0], "")
     ########## 部分字段放在最后进行检查 ##########
-    # 特殊的 genre
+    # genre 可能还要追加本地判断出的标签，先确保有值
     if final_info.genre is None:
         final_info.genre = []
     if movie.hard_sub:

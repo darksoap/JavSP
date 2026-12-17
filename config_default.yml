@@ -82,6 +82,15 @@ crawler:
   use_javdb_cover: fallback
   # 是否统一女优艺名。启用时会尝试将女优的多个艺名统一成一个
   normalize_actress_name: true
+  # 字段级的数据来源优先级：显式列出的抓取器优先，未列出的仍按上面 selection 的顺序补位
+  # 例如让发布日期以官方站为准、评分以 javdb 为准：
+  #   publish_date: [fanza, prestige]
+  #   score: [javdb]
+  # 此处的 genre: [javdb] 保持了旧版"分类优先取 javdb"的行为，删除后回退为 selection 顺序
+  field_precedence:
+    genre: [javdb]
+  # 多个来源对同一字段给出了不同的值时是否提示（仍按优先级选取，只是把不一致的情况告诉你）
+  warn_field_conflict: true
 
 ################################
 # 配置整理时的命名规则
