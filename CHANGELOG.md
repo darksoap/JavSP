@@ -1,5 +1,20 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+- 数据汇总支持字段级来源优先级：`crawler.field_precedence` 可指定如 `title: [javdb]`，未列出的站点仍按 `selection` 顺序补位
+- 多来源对同一字段取值不一致时给出提示（`crawler.warn_field_conflict`），debug 日志列出各来源取值
+- 整理输出增加三道安全检查：目标影片已存在则放弃该影片（不覆盖，目标与源是同一文件时跳过移动、不算冲突）；覆盖 NFO/封面/横版封面前先备份为 `.bak`（`summarizer.backup_on_overwrite`）；影片移动中途失败时逆序回滚已移动的文件
+- 新增 26 个离线测试用例（`unittest/test_summarizer.py`、`unittest/test_output_safety.py`）
+
+### Changed
+- 汇总不再改写各站点抓取到的原始数据（移除标题尾部女优名在副本上进行），便于追溯字段出处
+- 合并时明确区分“缺值”与“有效值”：空串/空列表不算数据，`uncensored=False` 算有效结论
+- 旧版写死的“分类优先取 javdb”改为默认配置中的 `field_precedence.genre: [javdb]`
+- 路径长度预算不足时不再硬截断文件名：改为按字符边界搜索可行前缀，仍不可行则直接放弃整理（避免留下超长或截半的文件名）
+- 整理失败时恢复现场：已备份但未重写的产物从 `.bak` 放回原位，并清理本次新建且仍为空的输出目录
+
 ## [v1.10.0](https://github.com/darksoap/JavSP/compare/v1.9.3...v1.10.0) (2026-06-13)
 
 ### Added
