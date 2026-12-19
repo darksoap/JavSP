@@ -13,29 +13,29 @@ authors = [
 requires-python = ">=3.11,<3.16"
 dynamic = ["version"]
 dependencies = [
-    "curl_cffi>=0.15",
+    "curl_cffi>=0.17.1",
     "colorama>=0.4.6",
-    "pillow>=12.0",
-    "requests[socks]>=2.32",
-    "tqdm>=4.67",
+    "pillow>=13.0.0",
+    "requests[socks]>=2.34.2",
+    "tqdm>=4.70.2",
     # https://stackoverflow.com/questions/446209/possible-values-from-sys-platform
-    "pywin32>=311; sys_platform == 'win32'",
-    "pycryptodome>=3.20.0",
-    "lxml>=6.0",
-    "confz>=2.0.1",
-    "pydantic-extra-types>=2.9.0",
-    "pendulum>=3.2.0",
+    "pywin32>=312; sys_platform == 'win32'",
+    "pycryptodome>=4.8.0",
+    "lxml>=6.2.1",
+    "confz>=2.1.0",
+    "pydantic-extra-types>=2.11.1",
+    "pendulum>=3.3.0",
 ]
 
 [project.optional-dependencies]
 crop = ["slimeface>=2024.9.27"]
 dev = [
-    "pytest>=9.0",
-    "flake8>=7.0.0",
-    "cx-freeze>=8.5",
+    "pytest>=9.2.0",
+    "flake8>=7.5.0",
+    "cx-freeze>=8.8.0",
     "types-lxml>=2026.2",
     "types-pillow>=10.2.0",
-    "ruff>=0.13",
+    "ruff>=0.17.7",
 ]
 
 [project.scripts]
