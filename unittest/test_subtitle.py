@@ -1,8 +1,6 @@
 import os
 from unittest.mock import patch
 
-import pytest
-
 from javsp.datatype import Movie
 
 DEFAULT_SIZE = 512 * 2**20  # 512 MiB
