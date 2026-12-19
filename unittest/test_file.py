@@ -1,10 +1,11 @@
 import os
+import shutil
 
 import pytest
 
 from javsp.file import scan_movies
 
-DEFAULT_SIZE = 512 * 2**20  # 512 MiB
+DEFAULT_SIZE = 233 * 2**20  # 略大于默认 minimum_size（232 MiB）
 
 
 def touch_file_size(path: str, size_bytes: int):
@@ -22,7 +23,8 @@ def prepare_files(files, tmp_path):
         path = tmp_path / name
         path.parent.mkdir(parents=True, exist_ok=True)
         touch_file_size(str(path), size)
-    return str(tmp_path)
+    yield str(tmp_path)
+    shutil.rmtree(tmp_path, ignore_errors=True)
 
 
 # 根文件夹下的单个影片文件
