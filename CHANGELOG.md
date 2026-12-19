@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [v1.11.0](https://github.com/darksoap/JavSP/compare/v1.10.1...v1.11.0) (2026-12-19)
 
 ### Added
 - 数据汇总支持字段级来源优先级：`crawler.field_precedence` 可指定如 `title: [javdb]`，未列出的站点仍按 `selection` 顺序补位
@@ -14,6 +14,7 @@
 - 旧版写死的“分类优先取 javdb”改为默认配置中的 `field_precedence.genre: [javdb]`
 - 路径长度预算不足时不再硬截断文件名：改为按字符边界搜索可行前缀，仍不可行则直接放弃整理（避免留下超长或截半的文件名）
 - 整理失败时恢复现场：已备份但未重写的产物从 `.bak` 放回原位，并清理本次新建且仍为空的输出目录
+- 升级主要依赖到新的大版本（curl_cffi 0.17.1、lxml 6.2.1、pillow 13.0.0、pycryptodome 4.8.0、pendulum 3.3.0 等），并同步上调 `pyproject.toml` 中的最低版本约束
 
 ## [v1.10.0](https://github.com/darksoap/JavSP/compare/v1.9.3...v1.10.0) (2026-06-13)
 
